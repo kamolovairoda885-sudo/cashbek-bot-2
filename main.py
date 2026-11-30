@@ -1,4 +1,6 @@
-import os, asyncio, sqlite3, re
+import os, asyncio, re
+from psycopg_pool import ConnectionPool
+from psycopg.rows import dict_row
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, F
@@ -10,16 +12,47 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 TZ=ZoneInfo('Asia/Tashkent')
 ADMIN=int(os.environ['ADMIN_ID']); bot=Bot(os.environ['BOT_TOKEN']); dp=Dispatcher()
-db=sqlite3.connect(os.getenv('DB_PATH','cashback.db')); db.row_factory=sqlite3.Row
+# PostgreSQL connection (Railway DATABASE_URL)
+DATABASE_URL = os.environ['DATABASE_URL']
+pool = ConnectionPool(conninfo=DATABASE_URL, min_size=1, max_size=5,
+                      kwargs={'row_factory': dict_row}, open=True)
 stores=['ELtro','Vibron','710 Market']
+
+class QueryResult:
+ def __init__(self, rows): self.rows=rows
+ def fetchone(self): return self.rows[0] if self.rows else None
+ def fetchall(self): return self.rows
+
 def sql(q,*a):
- c=db.execute(q,a); db.commit(); return c
+ # Current bot uses ? placeholders; psycopg uses %s.
+ q=q.replace('?', '%s')
+ with pool.connection() as conn:
+  with conn.cursor() as cur:
+   cur.execute(q,a)
+   result=cur.fetchall() if cur.description else []
+ return QueryResult(result)
+
 def now(): return datetime.now(TZ).isoformat(timespec='seconds')
-db.executescript('''CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, store TEXT, uz TEXT, ru TEXT, amount INTEGER, active INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, lang TEXT);
-CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, uid INTEGER, kind TEXT, store TEXT, product TEXT, amount INTEGER, status TEXT, detail TEXT, media TEXT, card TEXT, owner TEXT, created TEXT, paid_at TEXT, username TEXT);
-CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, ticket INTEGER, sender TEXT, body TEXT, media TEXT, created TEXT);
-CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);''')
+
+# Create tables once on startup. PostgreSQL SERIAL generates product/ticket IDs.
+SCHEMA = [
+ '''CREATE TABLE IF NOT EXISTS products (
+      id BIGSERIAL PRIMARY KEY, store TEXT, uz TEXT, ru TEXT,
+      amount INTEGER, active INTEGER DEFAULT 1)''',
+ '''CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, lang TEXT)''',
+ '''CREATE TABLE IF NOT EXISTS tickets (
+      id BIGSERIAL PRIMARY KEY, uid BIGINT, kind TEXT, store TEXT,
+      product TEXT, amount INTEGER, status TEXT, detail TEXT, media TEXT,
+      card TEXT, owner TEXT, created TEXT, paid_at TEXT, username TEXT)''',
+ '''CREATE TABLE IF NOT EXISTS history (
+      id BIGSERIAL PRIMARY KEY, ticket BIGINT, sender TEXT, body TEXT,
+      media TEXT, created TEXT)''',
+ '''CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)''',
+ '''CREATE INDEX IF NOT EXISTS tickets_paid_report_idx
+      ON tickets (status, paid_at, store)''',
+ '''CREATE INDEX IF NOT EXISTS tickets_owner_idx ON tickets (uid, id)'''
+]
+for statement in SCHEMA: sql(statement)
 seed=[[(10000,['Saiy Pods Pro 3','Power Bank','Clip-210','Smart Watch','Smart Braslet','3-pin iPhone zaryadchik']),(5000,['2-pin 20W iPhone zaryadchik','2-pin 35W iPhone zaryadchik'])],[(10000,['Power Bank','AirPods 4','Smart Watch X Series']),(5000,['7+1 Smart Watch','Pro 2','Pods 3','Pods 4']),(3000,['Samsung zaryadchik','iPhone golovka'])],[(10000,['Smart Watch X Series','2-pin 25W iPhone zaryadchik']),(5000,['Samsung 65W zaryadchik','iPhone Type-C kabel','Pro 2'])]]
 if not sql("SELECT 1 FROM meta WHERE k='seed'").fetchone():
  for store,groups in zip(stores,seed):
@@ -27,9 +60,9 @@ if not sql("SELECT 1 FROM meta WHERE k='seed'").fetchone():
    for name in names:
     ru=name.replace('zaryadchik','зарядное устройство').replace('golovka','адаптер').replace('kabel','кабель').replace('Smart Braslet','Смарт-браслет')
     sql('INSERT INTO products(store,uz,ru,amount) VALUES(?,?,?,?)',store,name,ru,amount)
- sql("INSERT INTO meta VALUES('seed','1')")
+ sql("INSERT INTO meta(k,v) VALUES('seed','1') ON CONFLICT (k) DO NOTHING")
 def lang(uid):
- r=sql('SELECT lang FROM users WHERE id=?',uid).fetchone(); return r[0] if r else 'uz'
+ r=sql('SELECT lang FROM users WHERE id=?',uid).fetchone(); return r['lang'] if r else 'uz'
 def tr(uid,u,r): return r if lang(uid)=='ru' else u
 def kb(items): return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=d)] for t,d in items])
 def reply(items): return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t)] for t in items],resize_keyboard=True,is_persistent=True)
@@ -46,7 +79,7 @@ async def start(m:Message,state:FSMContext):
  else: await m.answer('Til / Язык',reply_markup=kb([('O‘zbekcha','lang:uz'),('Русский','lang:ru')]))
 @dp.callback_query(F.data.startswith('lang:'))
 async def language(c:CallbackQuery):
- sql('INSERT OR REPLACE INTO users VALUES(?,?)',c.from_user.id,c.data.split(':')[1]); await c.answer(); await c.message.answer(tr(c.from_user.id,'Menyu','Меню'),reply_markup=reply([tr(c.from_user.id,'🎁 Cashback olish','🎁 Получить кешбэк'),tr(c.from_user.id,'📝 Shikoyat qoldirish','📝 Жалоба'),tr(c.from_user.id,'📋 Mening arizalarim','📋 Мои заявки'),'🌐 Til / Язык']))
+ sql('INSERT INTO users(id,lang) VALUES(?,?) ON CONFLICT (id) DO UPDATE SET lang=EXCLUDED.lang',c.from_user.id,c.data.split(':')[1]); await c.answer(); await c.message.answer(tr(c.from_user.id,'Menyu','Меню'),reply_markup=reply([tr(c.from_user.id,'🎁 Cashback olish','🎁 Получить кешбэк'),tr(c.from_user.id,'📝 Shikoyat qoldirish','📝 Жалоба'),tr(c.from_user.id,'📋 Mening arizalarim','📋 Мои заявки'),'🌐 Til / Язык']))
 @dp.message(F.text.in_(['🎁 Cashback olish','🎁 Получить кешбэк','📝 Shikoyat qoldirish','📝 Жалоба']))
 async def choose(m:Message,state:FSMContext):
  await state.clear(); kind='cash' if m.text.startswith('🎁') else 'complaint'; await state.update_data(kind=kind)
@@ -112,7 +145,7 @@ async def submit(m,state,user=None):
  if not d.get('product'): return
  detail=d.get('detail','')
  if d['kind']=='complaint': detail=f"{d.get('category')}\nSalbiy sharh: {d.get('negative')}\n{detail}"
- i=sql('INSERT INTO tickets(uid,kind,store,product,amount,status,detail,media,card,owner,created,username) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',u.id,d['kind'],d['store'],d['product'],d['amount'],'new',detail,d.get('media'),d.get('card'),d.get('owner'),now(),u.username).lastrowid
+ i=sql('INSERT INTO tickets(uid,kind,store,product,amount,status,detail,media,card,owner,created,username) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',u.id,d['kind'],d['store'],d['product'],d['amount'],'new',detail,d.get('media'),d.get('card'),d.get('owner'),now(),u.username).fetchone()['id']
  if d.get('negative_media'):
   sql('INSERT INTO history(ticket,sender,body,media,created) VALUES(?,?,?,?,?)',i,'customer','Salbiy sharh',d['negative_media'],now()); await sendmedia(ADMIN,d['negative_media'])
  await state.clear(); await m.answer(tr(u.id,f'Ariza #{i} qabul qilindi',f'Заявка #{i} принята')); await showticket(i)
